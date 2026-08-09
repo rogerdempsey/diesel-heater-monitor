@@ -8,7 +8,7 @@
  * total (litres), and serves it all on its own built-in webpage - no
  * SensESP or SignalK server required.
  *
- * Connect to it at:  http://CDHeater.local   (or the IP printed on Serial)
+ * Connect to it at:  http://Heater.local   (or the IP printed on Serial)
  *
  * Hardware:
  *   - ESP32 dev board
@@ -78,10 +78,10 @@
 #include "secrets.h" // WIFI_SSID/WIFI_PASSWORD - see secrets.h.example
 
 // ---------- USER CONFIG ----------
-// Device name on the network. Reachable at http://CDHeater.local
-// (also set as the WiFi/DHCP hostname, so it'll show as "CDHeater" in
+// Device name on the network. Reachable at http://Heater.local
+// (also set as the WiFi/DHCP hostname, so it'll show as "Heater" in
 // your router's client list too).
-const char* DEVICE_NAME = "CDHeater";
+const char* DEVICE_NAME = "Heater";
 
 
 // Calibrated volume delivered per pump pulse, in millilitres.
@@ -172,6 +172,48 @@ double tankCapacityLitres = -1.0;
 unsigned long lastTankMsgMs = 0;
 bool tankEverSeen = false;
 
+// ---------------------------------------------------------------------
+// Rolling 1-hour max tank level ("Fuel Level" on this board's own
+// dashboard) - same bucketed-max approach used on the Victron dashboard
+// for the same figure: smooths out normal sloshing under way, giving a
+// steadier number than the raw instantaneous reading. This one stays
+// local to this board's own page only - it is deliberately NOT included
+// in broadcastTelemetry(), so it never gets pushed to the Victron
+// dashboard.
+// ---------------------------------------------------------------------
+const unsigned long TANK_LEVEL_BUCKET_MS = 2UL * 60 * 1000UL; // 2 minutes/bucket
+const int TANK_LEVEL_NUM_BUCKETS = 30;                          // 30 * 2 min = 1 hour
+
+double tankLevelMaxPct[TANK_LEVEL_NUM_BUCKETS] = {0};
+uint32_t tankLevelBucketEpoch[TANK_LEVEL_NUM_BUCKETS] = {0}; // 0 = never written
+
+// Records one tank-level % sample into the rolling history. Only call
+// this with fresh (non-stale) readings.
+void recordTankLevelSample(double pct, unsigned long now) {
+  uint32_t epoch = now / TANK_LEVEL_BUCKET_MS + 1; // +1: 0 means "never written"
+  int idx = epoch % TANK_LEVEL_NUM_BUCKETS;
+  if (tankLevelBucketEpoch[idx] != epoch) {
+    tankLevelBucketEpoch[idx] = epoch;
+    tankLevelMaxPct[idx] = pct;
+  } else if (pct > tankLevelMaxPct[idx]) {
+    tankLevelMaxPct[idx] = pct;
+  }
+}
+
+// Returns the highest tank level % recorded in roughly the last hour,
+// or -1 if no samples have been recorded yet.
+double tankLevelMaxLast1h(unsigned long now) {
+  uint32_t currentEpoch = now / TANK_LEVEL_BUCKET_MS + 1;
+  double best = -1;
+  for (int i = 0; i < TANK_LEVEL_NUM_BUCKETS; i++) {
+    uint32_t epoch = tankLevelBucketEpoch[i];
+    if (epoch == 0) continue; // never written
+    if (currentEpoch - epoch >= (uint32_t)TANK_LEVEL_NUM_BUCKETS) continue; // outside the 1h window
+    if (tankLevelMaxPct[i] > best) best = tankLevelMaxPct[i];
+  }
+  return best;
+}
+
 volatile uint32_t pulseCount = 0;
 volatile unsigned long lastPulseMicros = 0;
 
@@ -212,6 +254,7 @@ void HandleNMEA2000Msg(const tN2kMsg &N2kMsg) {
   tankCapacityLitres = capacity;  // litres, full-tank capacity
   lastTankMsgMs = millis();
   tankEverSeen = true;
+  recordTankLevelSample(level, lastTankMsgMs);
 }
 
 // Litres currently in the tank, or -1 if we don't have a valid reading yet.
@@ -288,7 +331,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   <h1>&#128293; Diesel Heater Monitor</h1>
 
   <div class="card">
-    <h2><span class="dot" id="statusDot"></span>CDHeater</h2>
+    <h2><span class="dot" id="statusDot"></span>Heater</h2>
     <div class="sub-line" id="statusText">Loading&hellip;</div>
     <div class="rows">
       <div class="label">Burn rate</div><div class="value highlight-current" id="rate">&mdash;</div>
@@ -296,7 +339,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <div class="label">Lifetime used</div><div class="value" id="total">&mdash;</div>
       <div class="label">Tank level</div><div class="value" id="tankPct">&mdash;</div>
       <div class="label">Fuel remaining</div><div class="value" id="tankLitres">&mdash;</div>
-      <div class="label">Est. runtime left</div><div class="value" id="hoursLeft">&mdash;</div>
+      <div class="label">Fuel Level</div><div class="value" id="fuelLevel">&mdash;</div>
       <div class="label">Pulses</div><div class="value" id="pulses">&mdash;</div>
       <div class="label">Wi-Fi signal</div><div class="value" id="rssi">&mdash;</div>
     </div>
@@ -334,16 +377,16 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 
       const tankPctEl = document.getElementById('tankPct');
       const tankLitresEl = document.getElementById('tankLitres');
-      const hoursLeftEl = document.getElementById('hoursLeft');
+      const fuelLevelEl = document.getElementById('fuelLevel');
 
       if (!d.tank_seen) {
         tankPctEl.textContent = 'no data';
         tankLitresEl.textContent = 'no data';
-        hoursLeftEl.textContent = '--';
+        fuelLevelEl.textContent = 'no data';
       } else {
         tankPctEl.textContent = fmt(d.tank_pct, 0) + '%' + (d.tank_stale ? ' (stale)' : '');
         tankLitresEl.textContent = fmt(d.tank_litres, 1) + ' L' + (d.tank_stale ? ' (stale)' : '');
-        hoursLeftEl.textContent = (d.hours_remaining === null) ? '--' : fmt(d.hours_remaining, 1) + ' hrs';
+        fuelLevelEl.textContent = (d.tank_pct_max_1h === null) ? '--' : fmt(d.tank_pct_max_1h, 0) + '%';
       }
 
       const dot = document.getElementById('statusDot');
@@ -390,13 +433,14 @@ void handleData() {
   doc["tank_litres"]    = tankLitres;
   doc["tank_capacity_l"] = tankCapacityLitres;
 
-  // Estimated hours the heater can run before the tank runs dry, at the
-  // current burn rate. Only meaningful with a fresh tank reading and a
-  // non-zero burn rate (heater actually running).
-  if (!stale && tankLitres >= 0 && lastLitresPerHour > 0.001) {
-    doc["hours_remaining"] = tankLitres / lastLitresPerHour;
+  // "Fuel Level" on this board's own dashboard - highest tank % seen in
+  // the last hour. This board's page only; deliberately not part of
+  // broadcastTelemetry() below.
+  double maxPct = tankLevelMaxLast1h(millis());
+  if (maxPct >= 0) {
+    doc["tank_pct_max_1h"] = maxPct;
   } else {
-    doc["hours_remaining"] = (char*)nullptr; // JSON null
+    doc["tank_pct_max_1h"] = (char*)nullptr; // JSON null
   }
 
   String out;
@@ -410,10 +454,11 @@ void handleNotFound() {
 
 // Pushed to the dashboard every PUBLISH_INTERVAL_MS (see loop()) - same
 // fields it was previously scraping out of /data's JSON, trimmed to just
-// what it actually uses (no uptime_s/rssi/tank_litres/hours_remaining -
-// those were only ever for this board's own web page, and there's no
-// reason to grow every UDP packet with fields nobody on the other end
-// reads).
+// what it actually uses (no uptime_s/rssi/tank_litres/tank_pct_max_1h -
+// those are only ever for this board's own web page - tank_pct_max_1h
+// ["Fuel Level"] in particular is deliberately kept local and never
+// broadcast - and there's no reason to grow every UDP packet with fields
+// nobody on the other end reads).
 void broadcastTelemetry() {
   StaticJsonDocument<256> doc;
   noInterrupts();
@@ -500,13 +545,16 @@ void setup() {
   // ever takes longer than this, something's genuinely wedged, and this
   // forces a reboot rather than needing someone to notice and power-cycle
   // it. 20s is generous next to anything this loop should normally take.
-  esp_task_wdt_deinit(); // clear any watchdog the Arduino core already set up, so init below doesn't fail
-  esp_task_wdt_config_t wdtConfig = {
-    .timeout_ms = 20000,
-    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
-    .trigger_panic = true
-  };
-  esp_task_wdt_init(&wdtConfig);
+  //
+  // Uses the older, simpler two-argument esp_task_wdt_init(seconds, panic)
+  // API rather than the newer esp_task_wdt_config_t struct form (which
+  // doesn't exist before arduino-esp32 3.x) - this project deliberately
+  // pins the older espressif32 @ 6.9.0 platform (see platformio.ini, kept
+  // separate from the Victron dashboard/icebox boards specifically so the
+  // NMEA2000 library stack isn't put at risk by a core upgrade), and the
+  // watchdog API differs between the two. Note the units: this older
+  // signature takes the timeout in seconds, not milliseconds.
+  esp_task_wdt_init(20, true); // 20 second timeout, panic=true (triggers reboot)
   esp_task_wdt_add(NULL);
   Serial.println("Task watchdog armed (20s).");
 }
