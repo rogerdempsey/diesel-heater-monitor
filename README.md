@@ -107,25 +107,29 @@ Once connected, open:
 
 **http://192.168.8.65/** (or **http://Heater.local**)
 
-It shows one card, auto-refreshing every 2 seconds:
+It shows one main card, auto-refreshing every 2 seconds:
 
-- **Burn rate**: current fuel consumption, L/hr, highlighted since it's
-  the number you'll glance at most.
+- **[Burn rate](/graph)**: current fuel consumption in L/hr, highlighted in green. Clicking this label opens a dedicated **24-Hour Burn Rate Graph** page (`/graph`).
 - **Used today**: resets automatically at local midnight.
-- **Lifetime used**: persists across reboots/power cuts (see
-  **Persistence** below).
-- **Tank level**: the raw, current reading from the N2K bus, flagged
-  "(stale)" if no PGN 127505 update has arrived recently.
-- **Fuel remaining**: tank level converted to litres using the tank's
-  reported capacity.
-- **Fuel Level**: the highest tank level % seen in the last hour — see
-  **Fuel Level (1h max)** below for why this is separate from the raw
-  reading above, and why it's the one thing on this page that never
-  gets sent anywhere else.
+- **Lifetime used**: persists across reboots/power cuts (see **Persistence** below).
+- **Tank level**: the raw, current percentage reading from the N2K bus, flagged "(stale)" if no PGN 127505 update has arrived recently.
+- **Liters (Max)**: tank level converted to litres using the tank's reported capacity.
+- **[Fuel Level (Max)](/fuel-graph)**: the highest tank level percentage seen in the last hour to smooth out wave sloshing. Clicking this label opens a dedicated **24-Hour Fuel Level Graph** page (`/fuel-graph`).
 - **Pulses**: raw lifetime pulse count from the fuel pump sensor.
 - **Wi-Fi signal**: RSSI in dBm.
 
-A footer shows uptime.
+A footer shows uptime and time synchronized from NMEA GPS if available.
+
+### Web Endpoints & History Pages
+
+The web server hosts interactive graphing pages and JSON data endpoints:
+
+- **`/`**: Main Dashboard.
+- **`/graph`**: 24-Hour Burn Rate chart (renders 288 samples recorded at 5-minute intervals).
+- **`/history`**: JSON array endpoint feeding the burn rate graph.
+- **`/fuel-graph`**: 24-Hour Fuel Level chart (renders 288 fuel level percentage samples recorded at 5-minute intervals).
+- **`/fuel-history`**: JSON array endpoint feeding the fuel level graph.
+- **`/data`**: Real-time JSON telemetry stream for the dashboard.
 
 ## Wiring
 
@@ -179,22 +183,19 @@ resistor, which is correct here since this device sits mid-network, not
 at a physical end of the backbone — don't add one unless you know this
 board is genuinely at a bus endpoint.
 
-## Fuel Level (1h max)
+## Fuel Level & Graphing
 
-The tank card shows two different level-related numbers, deliberately:
+The tank card displays two different level-related numbers:
 
 - **Tank level**: the current, raw instantaneous reading from the N2K
   bus. Under way, fuel sloshing can make this jump around noticeably.
-- **Fuel Level**: the highest percentage seen in the last hour, smoothing
+- **Fuel Level (Max)**: the highest percentage seen in the last hour, smoothing
   out that sloshing into a steadier number — same bucketed-max approach
   used for the equivalent figure on the Victron dashboard.
 
-**Fuel Level is deliberately local to this board's own page only.** It
-is never included in the UDP telemetry pushed to the Victron dashboard
-(see `broadcastTelemetry()` in `src/main.cpp`) — only the raw tank
-level/capacity are sent there. If you want the Victron dashboard to show
-this same smoothed figure, that would need to be computed independently
-on that board's side, not relayed from here.
+Both **Burn Rate** and **Fuel Level** log samples every 5 minutes into circular history buffers (`historyBuffer` and `fuelHistoryBuffer`, holding 288 samples for a rolling 24-hour period).
+
+**Fuel Level history and 1h max figures are local to this board's web pages.** They are never included in the UDP telemetry pushed to the Victron dashboard (see `broadcastTelemetry()` in `src/main.cpp`) — only the raw tank level/capacity are sent there.
 
 ## Persistence
 
@@ -222,7 +223,7 @@ keeps working normally regardless.
 
 If the *dashboard* board's static IP ever changes, `DASHBOARD_IP` here
 needs updating to match, or the telemetry has nowhere to go. As noted in
-**Fuel Level** above, the smoothed 1-hour-max figure is intentionally
+**Fuel Level** above, the smoothed 1-hour-max figure and graph history are intentionally
 excluded from what gets sent — only the raw tank reading crosses over.
 
 ## Reliability
@@ -293,6 +294,6 @@ diesel-heater-monitor/
 │   ├── secrets.h.example  # Template - copy to secrets.h and fill in
 │   └── secrets.h           # Your real Wi-Fi credentials (gitignored)
 ├── src/
-│   └── diesel_heater_pulse_monitor.ino  # WiFi + pulse counting + NMEA2000 tank listening + web dashboard + UDP telemetry push
+│   └── main.cpp           # WiFi + pulse counting + NMEA2000 tank listening + web dashboard + graph pages + UDP telemetry
 └── README.md
 ```
