@@ -110,7 +110,7 @@ Once connected, open:
 It shows one main card, auto-refreshing every 2 seconds:
 
 - **[Burn rate](/graph)**: current fuel consumption in L/hr, highlighted in green. Clicking this label opens a dedicated **24-Hour Burn Rate Graph** page (`/graph`).
-- **Used today**: resets automatically at local midnight.
+- **[Used today](/today-graph)**: resets automatically at local midnight. Clicking this label opens a dedicated **30-Day Daily Usage Graph** page (`/today-graph`).
 - **Lifetime used**: persists across reboots/power cuts (see **Persistence** below).
 - **Tank level**: the raw, current percentage reading from the N2K bus, flagged "(stale)" if no PGN 127505 update has arrived recently.
 - **Liters (Max)**: tank level converted to litres using the tank's reported capacity.
@@ -127,6 +127,8 @@ The web server hosts interactive graphing pages and JSON data endpoints:
 - **`/`**: Main Dashboard.
 - **`/graph`**: 24-Hour Burn Rate chart (renders 288 samples recorded at 5-minute intervals).
 - **`/history`**: JSON array endpoint feeding the burn rate graph.
+- **`/today-graph`**: 30-Day Daily Consumption chart (renders peak liters consumed each day across 30 days).
+- **`/today-history`**: JSON array endpoint feeding the 30-day daily usage graph.
 - **`/fuel-graph`**: 24-Hour Fuel Level chart (renders 288 fuel level percentage samples recorded at 5-minute intervals).
 - **`/fuel-history`**: JSON array endpoint feeding the fuel level graph.
 - **`/data`**: Real-time JSON telemetry stream for the dashboard.
@@ -193,9 +195,9 @@ The tank card displays two different level-related numbers:
   out that sloshing into a steadier number — same bucketed-max approach
   used for the equivalent figure on the Victron dashboard.
 
-Both **Burn Rate** and **Fuel Level** log samples every 5 minutes into circular history buffers (`historyBuffer` and `fuelHistoryBuffer`, holding 288 samples for a rolling 24-hour period).
+Both **Burn Rate** and **Fuel Level** log samples every 5 minutes into circular history buffers (`historyBuffer` and `fuelHistoryBuffer`, holding 288 samples for a rolling 24-hour period). **Daily Usage** logs completed daily totals at midnight resets into a 30-entry circular buffer (`todayHistoryBuffer`).
 
-**Fuel Level history and 1h max figures are local to this board's web pages.** They are never included in the UDP telemetry pushed to the Victron dashboard (see `broadcastTelemetry()` in `src/main.cpp`) — only the raw tank level/capacity are sent there.
+**Fuel Level history, 30-day usage history, and 1h max figures are local to this board's web pages.** They are never included in the UDP telemetry pushed to the Victron dashboard (see `broadcastTelemetry()` in `src/main.cpp`) — only the raw tank level/capacity are sent there.
 
 ## Persistence
 

@@ -103,6 +103,35 @@ float fuelHistoryBuffer[HISTORY_SIZE] = {0.0f};
 int fuelHistoryHead = 0;
 int fuelHistoryCount = 0;
 
+// ---------- 30-DAY DAILY USAGE BUFFERS ----------
+const int TODAY_HISTORY_SIZE = 30;
+float todayHistoryBuffer[TODAY_HISTORY_SIZE] = {0.0f};
+int todayHistoryHead = 0;
+int todayHistoryCount = 0;
+
+void recordTodayHistorySample(float litres) {
+  todayHistoryBuffer[todayHistoryHead] = litres;
+  todayHistoryHead = (todayHistoryHead + 1) % TODAY_HISTORY_SIZE;
+  if (todayHistoryCount < TODAY_HISTORY_SIZE) todayHistoryCount++;
+}
+
+
+
+// Endpoint returning the 30-day data array
+void handleTodayHistory() {
+  DynamicJsonDocument doc(1024);
+  JsonArray arr = doc.to<JsonArray>();
+
+  for (int i = 0; i < todayHistoryCount; i++) {
+    int idx = (todayHistoryHead - todayHistoryCount + i + TODAY_HISTORY_SIZE) % TODAY_HISTORY_SIZE;
+    arr.add(todayHistoryBuffer[idx]);
+  }
+
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
 unsigned long lastHistorySampleMs = 0;
 const unsigned long HISTORY_SAMPLE_INTERVAL_MS = 300000UL; // 5 minutes
 
@@ -150,6 +179,26 @@ unsigned long lastPublishMs = 0;
 double totalLitresLifetime = 0.0;
 double totalLitresToday = 0.0;
 int lastResetDay = -1;
+
+void checkMidnightReset() {
+  time_t now = time(nullptr);
+  struct tm t;
+  localtime_r(&now, &t);
+  if (t.tm_year < 100) return;
+
+  if (lastResetDay == -1) {
+    lastResetDay = t.tm_mday;
+    return;
+  }
+  if (t.tm_mday != lastResetDay) {
+    recordTodayHistorySample((float)totalLitresToday);
+    
+    totalLitresToday = 0.0;
+    lastResetDay = t.tm_mday;
+    prefs.putFloat("today_l", 0.0f);
+    Serial.println("Midnight reset: daily total cleared and saved to 30-day history");
+  }
+}
 
 double lastLitresPerHour = 0.0;
 unsigned long lastPulseSeenMs = 0;
@@ -264,24 +313,6 @@ bool tankDataIsStale() {
   return (millis() - lastTankMsgMs) > TANK_STALE_MS;
 }
 
-// ---------- Daily reset ----------
-void checkMidnightReset() {
-  time_t now = time(nullptr);
-  struct tm t;
-  localtime_r(&now, &t);
-  if (t.tm_year < 100) return;
-
-  if (lastResetDay == -1) {
-    lastResetDay = t.tm_mday;
-    return;
-  }
-  if (t.tm_mday != lastResetDay) {
-    totalLitresToday = 0.0;
-    lastResetDay = t.tm_mday;
-    prefs.putFloat("today_l", 0.0f);
-    Serial.println("Midnight reset: daily total cleared");
-  }
-}
 
 // ---------- Web Dashboard (Main) ----------
 const char INDEX_HTML[] PROGMEM = R"HTML(
@@ -335,7 +366,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     <div class="sub-line" id="statusText">Loading&hellip;</div>
     <div class="rows">
       <div class="label"><a href="/graph">Burn rate</a></div><div class="value rate-accent" id="rate">&mdash;</div>
-      <div class="label">Used today</div><div class="value" id="today">&mdash;</div>
+      <div class="label"><a href="/today-graph">Used today</a></div><div class="value" id="today">&mdash;</div>
       <div class="label">Lifetime used</div><div class="value" id="total">&mdash;</div>
       <div class="label">Tank level</div><div class="value" id="tankPct">&mdash;</div>
       <div class="label">Liters (Max)</div><div class="value" id="tankLitres">&mdash;</div>
@@ -656,6 +687,127 @@ const char FUEL_GRAPH_HTML[] PROGMEM = R"HTML(
 </html>
 )HTML";
 
+const char TODAY_GRAPH_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>30-Day Daily Usage History</title>
+<style>
+  html { font-size: 32px; }
+  :root {
+    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
+    --accent2: #ffb020; --border: #24384a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 48px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 20px 0; text-align: center; }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 40px 44px; }
+  .back-btn {
+    display: inline-block; margin-bottom: 24px; color: var(--muted);
+    text-decoration: none; font-size: 0.8rem;
+  }
+  .back-btn:hover, .back-btn:visited, .back-btn:active { color: var(--text); text-decoration: none; }
+  canvas { width: 100%; height: 350px; display: block; margin-top: 20px; }
+  .info { color: var(--muted); font-size: 0.75rem; text-align: center; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a href="/" class="back-btn">&larr; Back to Dashboard</a>
+  <h1>30-Day Max Daily Consumption (Liters)</h1>
+  <div class="card">
+    <canvas id="chart"></canvas>
+    <div class="info" id="status">Loading daily history&hellip;</div>
+  </div>
+</div>
+
+<script>
+  async function drawTodayGraph() {
+    try {
+      const res = await fetch('/today-history');
+      if (!res.ok) throw new Error('Failed to load today history');
+      const history = await res.json();
+      
+      const canvas = document.getElementById('chart');
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+      
+      const w = rect.width;
+      const h = rect.height;
+      const padding = 40;
+      
+      ctx.clearRect(0, 0, w, h);
+      
+      if (!history || history.length === 0) {
+        document.getElementById('status').textContent = 'No 30-day historical usage recorded yet.';
+        return;
+      }
+
+      let maxVal = Math.max(...history, 1.0); 
+      maxVal = Math.ceil(maxVal);   
+
+      ctx.strokeStyle = '#24384a';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#8ea0b3';
+      ctx.font = '12px sans-serif';
+      
+      const steps = 4;
+      for (let i = 0; i <= steps; i++) {
+        const y = padding + (h - 2 * padding) * (1 - i / steps);
+        const val = (maxVal * (i / steps)).toFixed(1) + ' L';
+        ctx.beginPath();
+        ctx.moveTo(padding, y);
+        ctx.lineTo(w - padding, y);
+        ctx.stroke();
+        ctx.fillText(val, 5, y + 4);
+      }
+
+      ctx.beginPath();
+      ctx.strokeStyle = '#ffb020';
+      ctx.lineWidth = 3;
+
+      const stepX = (w - 2 * padding) / (history.length - 1 || 1);
+      
+      history.forEach((val, i) => {
+        const x = padding + i * stepX;
+        const normY = val / maxVal;
+        const y = (h - padding) - normY * (h - 2 * padding);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      ctx.fillText('-30d', padding, h - 10);
+      ctx.fillText('-15d', w / 2 - 12, h - 10);
+      ctx.fillText('Yesterday', w - padding - 40, h - 10);
+
+      document.getElementById('status').textContent = `Showing last ${history.length} days of daily consumption`;
+    } catch (e) {
+      document.getElementById('status').textContent = 'Error loading 30-day history data.';
+    }
+  }
+
+  drawTodayGraph();
+</script>
+</body>
+</html>
+)HTML";
+
+void handleTodayGraph() {
+  server.send_P(200, "text/html", TODAY_GRAPH_HTML);
+}
+
 void handleRoot() {
   server.send_P(200, "text/html", INDEX_HTML);
 }
@@ -780,6 +932,9 @@ void setup() {
   prefs.begin("heater", false);
   totalLitresLifetime = prefs.getFloat("total_l", 0.0f);
   totalLitresToday = prefs.getFloat("today_l", 0.0f);
+
+  server.on("/today-graph", handleTodayGraph);
+  server.on("/today-history", handleTodayHistory);
 
   WiFi.setHostname(DEVICE_NAME);
   WiFi.mode(WIFI_STA);
