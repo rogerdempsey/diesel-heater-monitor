@@ -1,5 +1,5 @@
 /*
- * Diesel Heater Fuel Pulse Monitor - Standalone Web Dashboard
+ * Diesel Heater Fuel Pulse & NMEA2000 Monitor - Standalone Web Dashboard
  * ESP32 firmware
  */
 
@@ -12,6 +12,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <esp_task_wdt.h>
+#include <esp_sntp.h>
 
 // ---------- NMEA2000 CAN pin config ----------
 #define ESP32_CAN_TX_PIN GPIO_NUM_5   // -> SN65HVD230 CTX
@@ -26,17 +27,22 @@ const char* DEVICE_NAME = "Heater";
 const float ML_PER_PULSE = 0.022f;
 
 const int PULSE_PIN = 27;                  
-const unsigned long DEBOUNCE_US = 4000UL;  
+const unsigned long DEBOUNCE_US = 80000UL;  
 const unsigned long PUBLISH_INTERVAL_MS = 2000UL; 
 
-// POSIX TZ string for BC Pacific Time (PT): fixed UTC-7 offset, no seasonal clock switches
-const char* TIMEZONE = "PST7";
+// POSIX TZ string for BC Pacific Time 
+const char* TIMEZONE = "MST7";
+const char* NTP_SERVER1 = "pool.ntp.org";
+const char* NTP_SERVER2 = "time.nist.gov";
 
-// UDP 10110 NMEA 0183 GPS listener config
-const uint16_t NMEA_UDP_PORT = 10110;
-WiFiUDP nmeaUdp;
-char nmeaBuffer[256];
-bool timeSyncedWithGPS = false;
+bool timeSyncedWithNTP = false;
+unsigned long lastNtpSyncMs = 0;
+
+void timeSyncCallback(struct timeval *tv) {
+  timeSyncedWithNTP = true;
+  lastNtpSyncMs = millis();
+  Serial.println(">>> NTP TIME SYNC SUCCESS <<<");
+}
 
 // N2K Fuel Tank Config
 const uint8_t N2K_FUEL_TANK_INSTANCE = 0;
@@ -93,9 +99,9 @@ const int TANK_LEVEL_NUM_BUCKETS = 30;
 double tankLevelMaxPct[TANK_LEVEL_NUM_BUCKETS] = {0};
 uint32_t tankLevelBucketEpoch[TANK_LEVEL_NUM_BUCKETS] = {0}; 
 
-// ---------- 24-HOUR HISTORY BUFFERS ----------
-const int HISTORY_SIZE = 288; // 288 samples @ 5-min intervals = 24 Hours
-float historyBuffer[HISTORY_SIZE] = {0.0f};
+// ---------- 24-HOUR BURN RATE & FUEL LEVEL HISTORY BUFFERS ----------
+const int HISTORY_SIZE = 288; // 288 samples * 5 minutes = 24 hours
+float historyPulseBuffer[HISTORY_SIZE] = {0.0f};
 int historyHead = 0;
 int historyCount = 0;
 
@@ -103,11 +109,44 @@ float fuelHistoryBuffer[HISTORY_SIZE] = {0.0f};
 int fuelHistoryHead = 0;
 int fuelHistoryCount = 0;
 
+double windowLitresPulse = 0.0; // Window accumulator for 5-min history samples
+
+// Persistence for 24-Hour Burn Rate History
+void save24hHistory() {
+  prefs.putBytes("hist_p", historyPulseBuffer, sizeof(historyPulseBuffer));
+  prefs.putInt("hist_head", historyHead);
+  prefs.putInt("hist_cnt", historyCount);
+}
+
+void load24hHistory() {
+  if (prefs.isKey("hist_cnt")) {
+    prefs.getBytes("hist_p", historyPulseBuffer, sizeof(historyPulseBuffer));
+    historyHead = prefs.getInt("hist_head", 0);
+    historyCount = prefs.getInt("hist_cnt", 0);
+    Serial.printf("Loaded 24-hour burn rate history from NVS (%d samples recorded)\n", historyCount);
+  }
+}
+
 // ---------- 30-DAY DAILY USAGE BUFFERS ----------
 const int TODAY_HISTORY_SIZE = 30;
 float todayHistoryBuffer[TODAY_HISTORY_SIZE] = {0.0f};
 int todayHistoryHead = 0;
 int todayHistoryCount = 0;
+
+void saveTodayHistory() {
+  prefs.putBytes("today_hist", todayHistoryBuffer, sizeof(todayHistoryBuffer));
+  prefs.putInt("today_head", todayHistoryHead);
+  prefs.putInt("today_cnt", todayHistoryCount);
+}
+
+void loadTodayHistory() {
+  if (prefs.isKey("today_cnt")) {
+    prefs.getBytes("today_hist", todayHistoryBuffer, sizeof(todayHistoryBuffer));
+    todayHistoryHead = prefs.getInt("today_head", 0);
+    todayHistoryCount = prefs.getInt("today_cnt", 0);
+    Serial.printf("Loaded 30-day history from NVS (%d days recorded)\n", todayHistoryCount);
+  }
+}
 
 void recordTodayHistorySample(float litres) {
   todayHistoryBuffer[todayHistoryHead] = litres;
@@ -115,9 +154,6 @@ void recordTodayHistorySample(float litres) {
   if (todayHistoryCount < TODAY_HISTORY_SIZE) todayHistoryCount++;
 }
 
-
-
-// Endpoint returning the 30-day data array
 void handleTodayHistory() {
   DynamicJsonDocument doc(1024);
   JsonArray arr = doc.to<JsonArray>();
@@ -135,10 +171,12 @@ void handleTodayHistory() {
 unsigned long lastHistorySampleMs = 0;
 const unsigned long HISTORY_SAMPLE_INTERVAL_MS = 300000UL; // 5 minutes
 
-void recordHistorySample(float lph) {
-  historyBuffer[historyHead] = lph;
+void recordHistorySample(float pulseLph) {
+  historyPulseBuffer[historyHead] = pulseLph;
   historyHead = (historyHead + 1) % HISTORY_SIZE;
   if (historyCount < HISTORY_SIZE) historyCount++;
+  
+  save24hHistory();
 }
 
 void recordFuelHistorySample(float pct) {
@@ -180,7 +218,14 @@ double totalLitresLifetime = 0.0;
 double totalLitresToday = 0.0;
 int lastResetDay = -1;
 
+// ---------- HOUR METER STATE ----------
+uint32_t totalRunSeconds = 0;
+unsigned long lastPulseSeenMs = 0;
+const unsigned long RUNNING_TIMEOUT_MS = 30000UL; 
+
 void checkMidnightReset() {
+  if (!timeSyncedWithNTP) return; 
+
   time_t now = time(nullptr);
   struct tm t;
   localtime_r(&now, &t);
@@ -190,18 +235,23 @@ void checkMidnightReset() {
     lastResetDay = t.tm_mday;
     return;
   }
+
   if (t.tm_mday != lastResetDay) {
-    recordTodayHistorySample((float)totalLitresToday);
-    
+    float finalYesterdayLitres = (float)totalLitresToday;
+
+    recordTodayHistorySample(finalYesterdayLitres);
+
     totalLitresToday = 0.0;
     lastResetDay = t.tm_mday;
     prefs.putFloat("today_l", 0.0f);
-    Serial.println("Midnight reset: daily total cleared and saved to 30-day history");
+
+    saveTodayHistory();
+
+    Serial.printf("Midnight reset complete. Recorded yesterday: %.3f L\n", finalYesterdayLitres);
   }
 }
 
 double lastLitresPerHour = 0.0;
-unsigned long lastPulseSeenMs = 0;
 
 // ---------- ISR ----------
 void IRAM_ATTR onPulse() {
@@ -209,78 +259,6 @@ void IRAM_ATTR onPulse() {
   if (now - lastPulseMicros > DEBOUNCE_US) {
     pulseCount++;
     lastPulseMicros = now;
-  }
-}
-
-// Convert UTC date/time fields directly to a Unix epoch
-time_t utcToEpoch(int year, int month, int day, int hour, int min, int sec) {
-  if (month <= 2) {
-    year -= 1;
-    month += 12;
-  }
-  long days = (365L * year) + (year / 4) - (year / 100) + (year / 400) 
-            + (306L * (month + 1) / 10) + day - 719591L;
-  return (time_t)((days * 86400L) + (hour * 3600L) + (min * 60L) + sec);
-}
-
-// ---------- NMEA 0183 GPS UDP PARSER ----------
-void processNmeaSentence(const char* sentence) {
-  if (strncmp(sentence + 3, "RMC", 3) == 0) {
-    char status = ',';
-    int hours = -1, mins = -1, secs = -1, day = -1, month = -1, year = -1;
-    
-    const char* p = sentence;
-    int field = 0;
-    while (*p && field < 10) {
-      if (*p == ',') {
-        field++;
-        p++;
-        if (field == 1 && *p != ',') {
-          sscanf(p, "%2d%2d%2d", &hours, &mins, &secs);
-        } else if (field == 2) {
-          status = *p;
-        } else if (field == 9 && *p != ',') {
-          sscanf(p, "%2d%2d%2d", &day, &month, &year);
-          year += 2000;
-        }
-      } else {
-        p++;
-      }
-    }
-
-    if (status == 'A' && hours >= 0 && day > 0) {
-      time_t epoch = utcToEpoch(year, month, day, hours, mins, secs);
-      struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
-      settimeofday(&tv, NULL);
-      timeSyncedWithGPS = true;
-    }
-  } else if (strncmp(sentence + 3, "ZDA", 3) == 0) {
-    int hours = -1, mins = -1, secs = -1, day = -1, month = -1, year = -1;
-    sscanf(sentence, "%*[^,],%2d%2d%2d.%*d,%d,%d,%d", &hours, &mins, &secs, &day, &month, &year);
-
-    if (hours >= 0 && day > 0 && year > 2000) {
-      time_t epoch = utcToEpoch(year, month, day, hours, mins, secs);
-      struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
-      settimeofday(&tv, NULL);
-      timeSyncedWithGPS = true;
-    }
-  }
-}
-
-void processGpsUdp() {
-  int packetSize = nmeaUdp.parsePacket();
-  if (packetSize > 0) {
-    int len = nmeaUdp.read(nmeaBuffer, sizeof(nmeaBuffer) - 1);
-    if (len > 0) {
-      nmeaBuffer[len] = '\0';
-      char* line = strtok(nmeaBuffer, "\r\n");
-      while (line != NULL) {
-        if (line[0] == '$') {
-          processNmeaSentence(line);
-        }
-        line = strtok(NULL, "\r\n");
-      }
-    }
   }
 }
 
@@ -313,260 +291,302 @@ bool tankDataIsStale() {
   return (millis() - lastTankMsgMs) > TANK_STALE_MS;
 }
 
-
-// ---------- Web Dashboard (Main) ----------
+// ---------- Web Dashboard (Main Layout) ----------
 const char INDEX_HTML[] PROGMEM = R"HTML(
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Diesel Heater Monitor</title>
+<title>Diesel Heater Telemetry</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-  html { font-size: 32px; }
   :root {
-    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
-    --accent: #3ddc84; --accent2: #ffb020; --blue: #5b9dff; --bad: #ff5c5c;
-    --border: #24384a;
+    --bg: #0b0f17;
+    --surface: #151c28;
+    --surface-border: #222d3d;
+    --text-primary: #f0f4f8;
+    --text-muted: #7e8b9b;
+    --accent-orange: #ff6b35;
+    --accent-green: #10b981;
+    --accent-blue: #3b82f6;
+    --accent-red: #ef4444;
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    margin: 0; padding: 48px; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background-color: var(--bg);
+    color: var(--text-primary);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    padding: 24px 16px;
+    min-height: 100vh;
   }
-  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 40px 0; text-align: center; }
-  .wrap { max-width: 960px; margin: 0 auto; }
+  .container { max-width: 1000px; margin: 0 auto; }
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--surface-border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; }
+  .badge {
+    padding: 4px 10px; border-radius: 20px; font-size: 0.75rem;
+    font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .badge-status { background: rgba(16, 185, 129, 0.15); color: var(--accent-green); border: 1px solid rgba(16, 185, 129, 0.3); }
+  .badge-status.offline { background: rgba(239, 68, 68, 0.15); color: var(--accent-red); border: 1px solid rgba(239, 68, 68, 0.3); }
+  .time-display { font-family: 'JetBrains Mono', monospace; font-size: 0.875rem; color: var(--text-muted); }
+  
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px; margin-bottom: 24px;
+  }
+  .kpi-card {
+    background: var(--surface); border: 1px solid var(--surface-border);
+    border-radius: 12px; padding: 20px; display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .kpi-label { font-size: 0.8rem; font-weight: 500; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; }
+  .kpi-value { font-family: 'JetBrains Mono', monospace; font-size: 1.75rem; font-weight: 700; }
+  .kpi-value.orange { color: var(--accent-orange); }
+  .kpi-value.green { color: var(--accent-green); }
+  .kpi-value.blue { color: var(--accent-blue); }
+  .kpi-unit { font-size: 0.9rem; color: var(--text-muted); font-weight: 500; margin-left: 4px; }
+  
+  .panel { background: var(--surface); border: 1px solid var(--surface-border); border-radius: 12px; padding: 20px 24px; margin-bottom: 24px; }
+  .panel-header { font-size: 1rem; font-weight: 600; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; color: var(--text-primary); }
+  .panel-header a { color: var(--accent-blue); text-decoration: none; font-size: 0.8rem; font-weight: 500; }
+  .panel-header a:hover { text-decoration: underline; }
+  
+  .data-list { display: flex; flex-direction: column; gap: 12px; margin-bottom: 24px; }
+  .data-row { display: flex; justify-content: space-between; align-items: center; padding-bottom: 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.04); }
+  .data-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .data-label { font-size: 0.875rem; color: var(--text-muted); }
+  .data-val { font-family: 'JetBrains Mono', monospace; font-size: 0.95rem; font-weight: 500; }
 
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 40px 44px; }
-  .card h2 { margin: 0 0 4px 0; font-size: 1.05rem; display: flex; align-items: center; gap: 16px; }
-  .dot { width: 18px; height: 18px; border-radius: 50%; background: var(--muted); display: inline-block; }
-  .dot.ok { background: var(--accent); }
-  .dot.stale { background: var(--bad); }
-  .sub-line { color: var(--muted); font-size: 0.8rem; margin-bottom: 28px; }
-  .rows { display: grid; grid-template-columns: 1fr auto; row-gap: 20px; column-gap: 24px; }
-  .rows .label { color: var(--muted); font-size: 0.9rem; }
-  .rows .label a, .rows .label a:visited, .rows .label a:hover, .rows .label a:active {
-    color: inherit;
-    text-decoration: none;
-    cursor: pointer;
-  }
-  .rows .value { font-weight: 600; font-size: 1rem; text-align: right; font-variant-numeric: tabular-nums; }
-  .value.rate-accent {
-    color: var(--accent);
-  }
-  .footer { text-align: center; color: var(--muted); font-size: 0.75rem; margin-top: 48px; }
+  .chart-section { border-top: 1px solid var(--surface-border); padding-top: 20px; margin-top: 8px; }
+  .chart-title { font-size: 0.875rem; font-weight: 600; color: var(--text-muted); margin-bottom: 16px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .chart-container { position: relative; height: 300px; width: 100%; }
+  
+  footer { margin-top: 32px; text-align: center; font-size: 0.75rem; color: var(--text-muted); }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>&#128293; Diesel Heater Monitor</h1>
+<div class="container">
+  <header>
+    <div class="brand">
+      <span style="font-size: 1.4rem;">🔥</span>
+      <h1>Diesel Heater Telemetry</h1>
+      <span id="statusBadge" class="badge badge-status">Connected</span>
+    </div>
+    <div class="time-display" id="timePill">--:--:--</div>
+  </header>
 
-  <div class="card">
-    <h2><span class="dot" id="statusDot"></span>Heater</h2>
-    <div class="sub-line" id="statusText">Loading&hellip;</div>
-    <div class="rows">
-      <div class="label"><a href="/graph">Burn rate</a></div><div class="value rate-accent" id="rate">&mdash;</div>
-      <div class="label"><a href="/today-graph">Used today</a></div><div class="value" id="today">&mdash;</div>
-      <div class="label">Lifetime used</div><div class="value" id="total">&mdash;</div>
-      <div class="label">Tank level</div><div class="value" id="tankPct">&mdash;</div>
-      <div class="label">Liters (Max)</div><div class="value" id="tankLitres">&mdash;</div>
-      <div class="label"><a href="/fuel-graph">Fuel Level (Max)</a></div><div class="value" id="fuelLevel">&mdash;</div>
-      <div class="label">Pulses</div><div class="value" id="pulses">&mdash;</div>
-      <div class="label">Wi-Fi signal</div><div class="value" id="rssi">&mdash;</div>
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Burn Rate</div>
+      <div class="kpi-value orange"><span id="rate">0.00</span><span class="kpi-unit">L/h</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Used Today</div>
+      <div class="kpi-value green"><span id="today">0.000</span><span class="kpi-unit">L</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><a href="/fuel-graph" style="color:inherit;text-decoration:none;">Fuel Level (1h Max) &rarr;</a></div>
+      <div class="kpi-value blue"><span id="fuelLevel1h">--</span><span class="kpi-unit">%</span></div>
     </div>
   </div>
 
-  <div class="footer">Auto-refreshing every 2s &middot; <span id="sys-stats">uptime &mdash;</span></div>
+  <div class="panel">
+    <div class="panel-header">
+      <span>System & Consumption</span>
+      <a href="/today-graph">30-Day History &rarr;</a>
+    </div>
+    <div class="data-list">
+      <div class="data-row"><span class="data-label">Lifetime Fuel</span><span class="data-val" id="total">&mdash;</span></div>
+      <div class="data-row"><span class="data-label">Total Run Time</span><span class="data-val" id="runHours">&mdash;</span></div>
+      <div class="data-row"><span class="data-label">Fuel Capacity (Max)</span><span class="data-val" id="tankLitres">&mdash;</span></div>
+      <div class="data-row"><span class="data-label">Fuel Level (Realtime)</span><span class="data-val" id="tankPctRealtime">&mdash;</span></div>
+      <div class="data-row"><span class="data-label">Metering Pulses</span><span class="data-val" id="pulses">&mdash;</span></div>
+      <div class="data-row"><span class="data-label">Wi-Fi Signal</span><span class="data-val" id="rssi">&mdash;</span></div>
+    </div>
+    <div class="chart-section">
+      <div class="chart-title">24-Hour Burn Rate History (L/h)</div>
+      <div class="chart-container">
+        <canvas id="burnRateChart"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    <span id="sys-stats">Uptime &mdash;</span> &middot; Refreshing live every 2s
+  </footer>
 </div>
 
 <script>
-  function fmt(n, digits) {
-    return Number(n).toFixed(digits);
-  }
+  let burnRateChart = null;
 
-  function fmtUptime(seconds) {
-    const d = Math.floor(seconds / 86400);
-    const h = Math.floor((seconds % 86400) / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    if (d > 0) return d + "d " + h + "h";
-    if (h > 0) return h + "h " + m + "m";
-    return m + "m";
+  async function loadBurnRateChart() {
+    try {
+      const res = await fetch('/history');
+      if (!res.ok) return;
+      const history = await res.json();
+
+      const labels = history.map((_, idx) => idx % 12 === 0 ? `-${Math.round((history.length - idx) * 5 / 60)}h` : '');
+
+      const ctx = document.getElementById('burnRateChart').getContext('2d');
+      if (burnRateChart) {
+        burnRateChart.data.labels = labels;
+        burnRateChart.data.datasets[0].data = history;
+        burnRateChart.update();
+      } else {
+        burnRateChart = new Chart(ctx, {
+          type: 'line',
+          data: {
+            labels: labels,
+            datasets: [{
+              label: 'Pulse Burn Rate (L/h)',
+              borderColor: '#ff6b35',
+              backgroundColor: 'rgba(255, 107, 53, 0.1)',
+              data: history,
+              borderWidth: 2,
+              tension: 0.3,
+              fill: true
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+              x: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' } },
+              y: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' }, beginAtZero: true }
+            }
+          }
+        });
+      }
+    } catch (e) {}
   }
 
   async function refresh() {
     try {
       const res = await fetch('/data');
-      if (!res.ok) throw new Error('bad response');
+      if (!res.ok) throw new Error();
       const d = await res.json();
 
-      document.getElementById('rate').textContent = fmt(d.rate_lph, 2) + ' L/hr';
-      document.getElementById('today').textContent = fmt(d.today_l, 3) + ' L';
-      document.getElementById('total').textContent = fmt(d.total_l, 3) + ' L';
+      document.getElementById('rate').textContent = d.rate_lph.toFixed(2);
+      document.getElementById('today').textContent = d.today_l.toFixed(3);
+      document.getElementById('total').textContent = d.total_l.toFixed(3) + ' L';
+      document.getElementById('runHours').textContent = d.hours_run.toFixed(1) + ' hrs';
       document.getElementById('pulses').textContent = d.pulses;
       document.getElementById('rssi').textContent = d.rssi + ' dBm';
-      
-      let sysStatsText = 'uptime ' + fmtUptime(d.uptime_s);
-      if (d.time_str) {
-        sysStatsText += ' \u00B7 ' + d.time_str;
-      }
-      document.getElementById('sys-stats').textContent = sysStatsText;
 
-      const tankPctEl = document.getElementById('tankPct');
-      const tankLitresEl = document.getElementById('tankLitres');
-      const fuelLevelEl = document.getElementById('fuelLevel');
+      document.getElementById('timePill').textContent = d.time_str ? d.time_str : 'No NTP';
+      document.getElementById('sys-stats').textContent = 'Uptime: ' + Math.floor(d.uptime_s / 3600) + 'h ' + Math.floor((d.uptime_s % 3600) / 60) + 'm';
 
+      const tankPctRealtimeEl = document.getElementById('tankPctRealtime');
       if (!d.tank_seen) {
-        tankPctEl.textContent = 'no data';
-        tankLitresEl.textContent = 'no data';
-        fuelLevelEl.textContent = 'no data';
+        tankPctRealtimeEl.textContent = '--';
+        document.getElementById('tankLitres').textContent = 'N/A';
+        document.getElementById('fuelLevel1h').textContent = '--';
       } else {
-        tankPctEl.textContent = fmt(d.tank_pct, 0) + '%' + (d.tank_stale ? ' (stale)' : '');
-        tankLitresEl.textContent = (d.tank_litres_max_1h === null) ? '--' : fmt(d.tank_litres_max_1h, 1) + ' L' + (d.tank_stale ? ' (stale)' : '');
-        fuelLevelEl.textContent = (d.tank_pct_max_1h === null) ? '--' : fmt(d.tank_pct_max_1h, 0) + '%';
+        tankPctRealtimeEl.textContent = d.tank_pct.toFixed(0) + '%';
+        document.getElementById('tankLitres').textContent = d.tank_litres_max_1h ? d.tank_litres_max_1h.toFixed(1) + ' L' : '--';
+        document.getElementById('fuelLevel1h').textContent = d.tank_pct_max_1h ? d.tank_pct_max_1h.toFixed(0) : '--';
       }
 
-      const dot = document.getElementById('statusDot');
-      dot.classList.add('ok');
-      dot.classList.remove('stale');
-      document.getElementById('statusText').textContent = 'Live';
+      const badge = document.getElementById('statusBadge');
+      badge.textContent = 'Connected';
+      badge.className = 'badge badge-status';
     } catch (e) {
-      const dot = document.getElementById('statusDot');
-      dot.classList.remove('ok');
-      dot.classList.add('stale');
-      document.getElementById('statusText').textContent = 'Connection lost - retrying...';
+      const badge = document.getElementById('statusBadge');
+      badge.textContent = 'Offline';
+      badge.className = 'badge badge-status offline';
     }
   }
 
-  refresh();
-  setInterval(refresh, 2000);
+  window.addEventListener('DOMContentLoaded', () => {
+    refresh();
+    loadBurnRateChart();
+    setInterval(refresh, 2000);
+    setInterval(loadBurnRateChart, 60000); // refresh graph data every minute
+  });
 </script>
 </body>
 </html>
 )HTML";
 
-// ---------- Web Dashboard (24-Hour Burn Rate Graph Page) ----------
+// ---------- Web Dashboard 24h Burn Rate Graph ----------
 const char GRAPH_HTML[] PROGMEM = R"HTML(
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Burn Rate History</title>
+<title>24-Hour Burn Rate History</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-  html { font-size: 32px; }
   :root {
-    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
-    --accent: #3ddc84; --border: #24384a;
+    --bg: #0b0f17; --surface: #151c28; --surface-border: #222d3d;
+    --text-primary: #f0f4f8; --text-muted: #7e8b9b;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 48px; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-  }
-  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 20px 0; text-align: center; }
-  .wrap { max-width: 960px; margin: 0 auto; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 40px 44px; }
-  .back-btn {
-    display: inline-block; margin-bottom: 24px; color: var(--muted);
-    text-decoration: none; font-size: 0.8rem;
-  }
-  .back-btn:hover, .back-btn:visited, .back-btn:active { color: var(--text); text-decoration: none; }
-  canvas { width: 100%; height: 350px; display: block; margin-top: 20px; }
-  .info { color: var(--muted); font-size: 0.75rem; text-align: center; margin-top: 16px; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text-primary); font-family: 'Inter', sans-serif; padding: 32px 16px; }
+  .container { max-width: 1000px; margin: 0 auto; }
+  .back-btn { display: inline-block; margin-bottom: 20px; color: var(--text-muted); text-decoration: none; font-size: 0.9rem; }
+  .back-btn:hover { color: var(--text-primary); }
+  .card { background: var(--surface); border: 1px solid var(--surface-border); border-radius: 12px; padding: 24px; }
+  h1 { font-size: 1.25rem; font-weight: 600; margin-bottom: 20px; }
+  .chart-container { position: relative; height: 450px; width: 100%; }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="container">
   <a href="/" class="back-btn">&larr; Back to Dashboard</a>
-  <h1>24-Hour Burn Rate (L/hr)</h1>
   <div class="card">
-    <canvas id="chart"></canvas>
-    <div class="info" id="status">Loading graph history&hellip;</div>
+    <h1>24-Hour Burn Rate History (L/h)</h1>
+    <div class="chart-container">
+      <canvas id="chart"></canvas>
+    </div>
   </div>
 </div>
-
 <script>
   async function drawGraph() {
     try {
       const res = await fetch('/history');
-      if (!res.ok) throw new Error('Failed to load history');
+      if (!res.ok) return;
       const history = await res.json();
-      
-      const canvas = document.getElementById('chart');
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      canvas.width = rect.width * dpr;
-      canvas.height = rect.height * dpr;
-      
-      const ctx = canvas.getContext('2d');
-      ctx.scale(dpr, dpr);
-      
-      const w = rect.width;
-      const h = rect.height;
-      const padding = 40;
-      
-      ctx.clearRect(0, 0, w, h);
-      
-      if (!history || history.length === 0) {
-        document.getElementById('status').textContent = 'No historical data recorded yet.';
-        return;
-      }
 
-      let maxVal = Math.max(...history, 0.5); 
-      maxVal = Math.ceil(maxVal * 10) / 10;   
+      const labels = history.map((_, idx) => idx % 12 === 0 ? `-${Math.round((history.length - idx) * 5 / 60)}h` : '');
 
-      // Grid lines
-      ctx.strokeStyle = '#24384a';
-      ctx.lineWidth = 1;
-      ctx.fillStyle = '#8ea0b3';
-      ctx.font = '12px sans-serif';
-      
-      const steps = 4;
-      for (let i = 0; i <= steps; i++) {
-        const y = padding + (h - 2 * padding) * (1 - i / steps);
-        const val = (maxVal * (i / steps)).toFixed(2);
-        ctx.beginPath();
-        ctx.moveTo(padding, y);
-        ctx.lineTo(w - padding, y);
-        ctx.stroke();
-        ctx.fillText(val, 5, y + 4);
-      }
-
-      // Plot data
-      ctx.beginPath();
-      ctx.strokeStyle = '#3ddc84';
-      ctx.lineWidth = 3;
-
-      const stepX = (w - 2 * padding) / (history.length - 1 || 1);
-      
-      history.forEach((val, i) => {
-        const x = padding + i * stepX;
-        const normY = val / maxVal;
-        const y = (h - padding) - normY * (h - 2 * padding);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      const ctx = document.getElementById('chart').getContext('2d');
+      new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: labels,
+          datasets: [
+            { label: 'Pulse Burn Rate (L/h)', borderColor: '#ff6b35', backgroundColor: 'rgba(255, 107, 53, 0.1)', data: history, borderWidth: 2, tension: 0.3, fill: true }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#7e8b9b' } } },
+          scales: {
+            x: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' } },
+            y: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' }, beginAtZero: true }
+          }
+        }
       });
-      ctx.stroke();
-
-      // Time axis labels
-      ctx.fillText('-24h', padding, h - 10);
-      ctx.fillText('-12h', w / 2 - 12, h - 10);
-      ctx.fillText('Now', w - padding - 20, h - 10);
-
-      document.getElementById('status').textContent = `Showing last ${history.length} samples (5-min intervals)`;
-    } catch (e) {
-      document.getElementById('status').textContent = 'Error loading history data.';
-    }
+    } catch (e) {}
   }
-
-  drawGraph();
-  setInterval(drawGraph, 60000); // refresh every minute
+  window.addEventListener('DOMContentLoaded', drawGraph);
 </script>
 </body>
 </html>
 )HTML";
 
-// ---------- Web Dashboard (24-Hour Fuel Level Graph Page) ----------
 const char FUEL_GRAPH_HTML[] PROGMEM = R"HTML(
 <!DOCTYPE html>
 <html lang="en">
@@ -574,114 +594,71 @@ const char FUEL_GRAPH_HTML[] PROGMEM = R"HTML(
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fuel Level History</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-  html { font-size: 32px; }
   :root {
-    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
-    --blue: #5b9dff; --border: #24384a;
+    --bg: #0b0f17; --surface: #151c28; --surface-border: #222d3d;
+    --text-primary: #f0f4f8; --text-muted: #7e8b9b;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 48px; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-  }
-  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 20px 0; text-align: center; }
-  .wrap { max-width: 960px; margin: 0 auto; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 40px 44px; }
-  .back-btn {
-    display: inline-block; margin-bottom: 24px; color: var(--muted);
-    text-decoration: none; font-size: 0.8rem;
-  }
-  .back-btn:hover, .back-btn:visited, .back-btn:active { color: var(--text); text-decoration: none; }
-  canvas { width: 100%; height: 350px; display: block; margin-top: 20px; }
-  .info { color: var(--muted); font-size: 0.75rem; text-align: center; margin-top: 16px; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text-primary); font-family: 'Inter', sans-serif; padding: 32px 16px; }
+  .container { max-width: 1000px; margin: 0 auto; }
+  .back-btn { display: inline-block; margin-bottom: 20px; color: var(--text-muted); text-decoration: none; font-size: 0.9rem; }
+  .back-btn:hover { color: var(--text-primary); }
+  .card { background: var(--surface); border: 1px solid var(--surface-border); border-radius: 12px; padding: 24px; }
+  h1 { font-size: 1.25rem; font-weight: 600; margin-bottom: 20px; }
+  .chart-container { position: relative; height: 450px; width: 100%; }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="container">
   <a href="/" class="back-btn">&larr; Back to Dashboard</a>
-  <h1>24-Hour Fuel Level (%)</h1>
   <div class="card">
-    <canvas id="chart"></canvas>
-    <div class="info" id="status">Loading fuel level history&hellip;</div>
+    <h1>24-Hour Fuel Level History (%)</h1>
+    <div class="chart-container">
+      <canvas id="chart"></canvas>
+    </div>
   </div>
 </div>
-
 <script>
   async function drawFuelGraph() {
     try {
       const res = await fetch('/fuel-history');
-      if (!res.ok) throw new Error('Failed to load fuel history');
+      if (!res.ok) return;
       const history = await res.json();
-      
-      const canvas = document.getElementById('chart');
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      canvas.width = rect.width * dpr;
-      canvas.height = rect.height * dpr;
-      
-      const ctx = canvas.getContext('2d');
-      ctx.scale(dpr, dpr);
-      
-      const w = rect.width;
-      const h = rect.height;
-      const padding = 40;
-      
-      ctx.clearRect(0, 0, w, h);
-      
-      if (!history || history.length === 0) {
-        document.getElementById('status').textContent = 'No historical fuel data recorded yet.';
-        return;
-      }
 
-      const maxVal = 100; // Fuel level percentage fixed scale
+      const labels = history.map((_, idx) => idx % 12 === 0 ? `-${Math.round((history.length - idx) * 5 / 60)}h` : '');
 
-      // Grid lines
-      ctx.strokeStyle = '#24384a';
-      ctx.lineWidth = 1;
-      ctx.fillStyle = '#8ea0b3';
-      ctx.font = '12px sans-serif';
-      
-      const steps = 4;
-      for (let i = 0; i <= steps; i++) {
-        const y = padding + (h - 2 * padding) * (1 - i / steps);
-        const val = Math.round(maxVal * (i / steps)) + '%';
-        ctx.beginPath();
-        ctx.moveTo(padding, y);
-        ctx.lineTo(w - padding, y);
-        ctx.stroke();
-        ctx.fillText(val, 5, y + 4);
-      }
-
-      // Plot data
-      ctx.beginPath();
-      ctx.strokeStyle = '#5b9dff';
-      ctx.lineWidth = 3;
-
-      const stepX = (w - 2 * padding) / (history.length - 1 || 1);
-      
-      history.forEach((val, i) => {
-        const x = padding + i * stepX;
-        const normY = Math.max(0, Math.min(100, val)) / maxVal;
-        const y = (h - padding) - normY * (h - 2 * padding);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      const ctx = document.getElementById('chart').getContext('2d');
+      new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: labels,
+          datasets: [{
+            label: 'Fuel Level (%)',
+            borderColor: '#3b82f6',
+            backgroundColor: 'rgba(59, 130, 246, 0.1)',
+            data: history,
+            borderWidth: 2,
+            tension: 0.3,
+            fill: true
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#7e8b9b' } } },
+          scales: {
+            x: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' } },
+            y: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' }, min: 0, max: 100 }
+          }
+        }
       });
-      ctx.stroke();
-
-      // Time axis labels
-      ctx.fillText('-24h', padding, h - 10);
-      ctx.fillText('-12h', w / 2 - 12, h - 10);
-      ctx.fillText('Now', w - padding - 20, h - 10);
-
-      document.getElementById('status').textContent = `Showing last ${history.length} samples (5-min intervals)`;
-    } catch (e) {
-      document.getElementById('status').textContent = 'Error loading fuel history data.';
-    }
+    } catch (e) {}
   }
-
-  drawFuelGraph();
-  setInterval(drawFuelGraph, 60000); // refresh every minute
+  window.addEventListener('DOMContentLoaded', drawFuelGraph);
 </script>
 </body>
 </html>
@@ -693,112 +670,69 @@ const char TODAY_GRAPH_HTML[] PROGMEM = R"HTML(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>30-Day Daily Usage History</title>
+<title>30-Day Usage History</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-  html { font-size: 32px; }
   :root {
-    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
-    --accent2: #ffb020; --border: #24384a;
+    --bg: #0b0f17; --surface: #151c28; --surface-border: #222d3d;
+    --text-primary: #f0f4f8; --text-muted: #7e8b9b;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 48px; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-  }
-  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 20px 0; text-align: center; }
-  .wrap { max-width: 960px; margin: 0 auto; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 40px 44px; }
-  .back-btn {
-    display: inline-block; margin-bottom: 24px; color: var(--muted);
-    text-decoration: none; font-size: 0.8rem;
-  }
-  .back-btn:hover, .back-btn:visited, .back-btn:active { color: var(--text); text-decoration: none; }
-  canvas { width: 100%; height: 350px; display: block; margin-top: 20px; }
-  .info { color: var(--muted); font-size: 0.75rem; text-align: center; margin-top: 16px; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text-primary); font-family: 'Inter', sans-serif; padding: 32px 16px; }
+  .container { max-width: 1000px; margin: 0 auto; }
+  .back-btn { display: inline-block; margin-bottom: 20px; color: var(--text-muted); text-decoration: none; font-size: 0.9rem; }
+  .back-btn:hover { color: var(--text-primary); }
+  .card { background: var(--surface); border: 1px solid var(--surface-border); border-radius: 12px; padding: 24px; }
+  h1 { font-size: 1.25rem; font-weight: 600; margin-bottom: 20px; }
+  .chart-container { position: relative; height: 450px; width: 100%; }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="container">
   <a href="/" class="back-btn">&larr; Back to Dashboard</a>
-  <h1>30-Day Max Daily Consumption (Liters)</h1>
   <div class="card">
-    <canvas id="chart"></canvas>
-    <div class="info" id="status">Loading daily history&hellip;</div>
+    <h1>30-Day Daily Fuel Consumption (Liters)</h1>
+    <div class="chart-container">
+      <canvas id="chart"></canvas>
+    </div>
   </div>
 </div>
-
 <script>
   async function drawTodayGraph() {
     try {
       const res = await fetch('/today-history');
-      if (!res.ok) throw new Error('Failed to load today history');
+      if (!res.ok) return;
       const history = await res.json();
-      
-      const canvas = document.getElementById('chart');
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      canvas.width = rect.width * dpr;
-      canvas.height = rect.height * dpr;
-      
-      const ctx = canvas.getContext('2d');
-      ctx.scale(dpr, dpr);
-      
-      const w = rect.width;
-      const h = rect.height;
-      const padding = 40;
-      
-      ctx.clearRect(0, 0, w, h);
-      
-      if (!history || history.length === 0) {
-        document.getElementById('status').textContent = 'No 30-day historical usage recorded yet.';
-        return;
-      }
 
-      let maxVal = Math.max(...history, 1.0); 
-      maxVal = Math.ceil(maxVal);   
+      const labels = history.map((_, idx) => `-${history.length - idx}d`);
 
-      ctx.strokeStyle = '#24384a';
-      ctx.lineWidth = 1;
-      ctx.fillStyle = '#8ea0b3';
-      ctx.font = '12px sans-serif';
-      
-      const steps = 4;
-      for (let i = 0; i <= steps; i++) {
-        const y = padding + (h - 2 * padding) * (1 - i / steps);
-        const val = (maxVal * (i / steps)).toFixed(1) + ' L';
-        ctx.beginPath();
-        ctx.moveTo(padding, y);
-        ctx.lineTo(w - padding, y);
-        ctx.stroke();
-        ctx.fillText(val, 5, y + 4);
-      }
-
-      ctx.beginPath();
-      ctx.strokeStyle = '#ffb020';
-      ctx.lineWidth = 3;
-
-      const stepX = (w - 2 * padding) / (history.length - 1 || 1);
-      
-      history.forEach((val, i) => {
-        const x = padding + i * stepX;
-        const normY = val / maxVal;
-        const y = (h - padding) - normY * (h - 2 * padding);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      const ctx = document.getElementById('chart').getContext('2d');
+      new Chart(ctx, {
+        type: 'bar',
+        data: {
+          labels: labels,
+          datasets: [{
+            label: 'Daily Fuel (L)',
+            backgroundColor: '#10b981',
+            data: history,
+            borderRadius: 4
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#7e8b9b' } } },
+          scales: {
+            x: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' } },
+            y: { grid: { color: '#222d3d' }, ticks: { color: '#7e8b9b' }, beginAtZero: true }
+          }
+        }
       });
-      ctx.stroke();
-
-      ctx.fillText('-30d', padding, h - 10);
-      ctx.fillText('-15d', w / 2 - 12, h - 10);
-      ctx.fillText('Yesterday', w - padding - 40, h - 10);
-
-      document.getElementById('status').textContent = `Showing last ${history.length} days of daily consumption`;
-    } catch (e) {
-      document.getElementById('status').textContent = 'Error loading 30-day history data.';
-    }
+    } catch (e) {}
   }
-
-  drawTodayGraph();
+  window.addEventListener('DOMContentLoaded', drawTodayGraph);
 </script>
 </body>
 </html>
@@ -826,7 +760,7 @@ void handleHistory() {
 
   for (int i = 0; i < historyCount; i++) {
     int idx = (historyHead - historyCount + i + HISTORY_SIZE) % HISTORY_SIZE;
-    arr.add(historyBuffer[idx]);
+    arr.add(historyPulseBuffer[idx]);
   }
 
   String out;
@@ -854,19 +788,28 @@ void handleData() {
   uint32_t currentPulses = pulseCount;
   interrupts();
 
-  doc["rate_lph"]  = lastLitresPerHour;
-  doc["today_l"]   = totalLitresToday;
-  doc["total_l"]   = totalLitresLifetime;
-  doc["pulses"]    = currentPulses;
-  doc["uptime_s"]  = millis() / 1000;
-  doc["rssi"]      = WiFi.RSSI();
+  doc["rate_lph"]          = lastLitresPerHour;
+  doc["today_l"]           = totalLitresToday;
+  doc["total_l"]           = totalLitresLifetime;
+  doc["hours_run"]         = totalRunSeconds / 3600.0;
+  doc["pulses"]            = currentPulses;
+  doc["uptime_s"]          = millis() / 1000;
+  doc["rssi"]              = WiFi.RSSI();
 
-  if (timeSyncedWithGPS) {
+  bool isFresh = timeSyncedWithNTP && ((millis() - lastNtpSyncMs) < 7200000UL);
+  doc["time_ok"] = isFresh;
+
+  if (timeSyncedWithNTP) {
     time_t now = time(nullptr);
     struct tm t;
     localtime_r(&now, &t);
     char timeBuf[16];
-    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    
+    int hour12 = t.tm_hour % 12;
+    if (hour12 == 0) hour12 = 12;
+    const char* ampm = (t.tm_hour >= 12) ? "PM" : "AM";
+    
+    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d %s", hour12, t.tm_min, t.tm_sec, ampm);
     doc["time_str"] = timeBuf;
   } else {
     doc["time_str"] = (char*)nullptr;
@@ -912,6 +855,7 @@ void broadcastTelemetry() {
   doc["today_l"]  = totalLitresToday;
   doc["total_l"]  = totalLitresLifetime;
   doc["pulses"]   = currentPulses;
+
   doc["tank_seen"]        = tankEverSeen;
   doc["tank_stale"]       = tankDataIsStale();
   doc["tank_pct"]         = tankLevelPercent;
@@ -926,12 +870,16 @@ void broadcastTelemetry() {
 
 void setup() {
   Serial.begin(115200);
+
   pinMode(PULSE_PIN, INPUT);
   attachInterrupt(digitalPinToInterrupt(PULSE_PIN), onPulse, FALLING);
 
   prefs.begin("heater", false);
   totalLitresLifetime = prefs.getFloat("total_l", 0.0f);
   totalLitresToday = prefs.getFloat("today_l", 0.0f);
+  totalRunSeconds = prefs.getUInt("run_sec", 0);
+  loadTodayHistory();
+  load24hHistory();
 
   server.on("/today-graph", handleTodayGraph);
   server.on("/today-history", handleTodayHistory);
@@ -963,15 +911,10 @@ void setup() {
     Serial.println("mDNS setup failed");
   }
 
-  // Set permanent Pacific Time zone (BC, Canada)
-  setenv("TZ", TIMEZONE, 1);
-  tzset();
+  sntp_set_time_sync_notification_cb(timeSyncCallback);
+  configTzTime(TIMEZONE, NTP_SERVER1, NTP_SERVER2);
+  Serial.println("Configured NTP internet time synchronization");
 
-  // Start UDP listener for GPS sentences on port 10110
-  nmeaUdp.begin(NMEA_UDP_PORT);
-  Serial.printf("Listening for NMEA GPS UDP time on port %u\n", NMEA_UDP_PORT);
-
-  // ---- NMEA2000 setup (listen-only) ----
   NMEA2000.SetMsgHandler(HandleNMEA2000Msg);
   NMEA2000.SetMode(tNMEA2000::N2km_ListenOnly);
   NMEA2000.EnableForward(false); 
@@ -1000,23 +943,30 @@ void loop() {
   esp_task_wdt_reset(); 
   maintainWiFi();
   server.handleClient();
-  processGpsUdp(); 
   checkMidnightReset();
 
   NMEA2000.ParseMessages(); 
 
   unsigned long nowMs = millis();
 
-  // Record history point every 5 minutes
+  // Handle 5-minute sampling interval for 24-hour historical logs
   if (nowMs - lastHistorySampleMs >= HISTORY_SAMPLE_INTERVAL_MS || historyCount == 0) {
+    // Calculate average L/h over the 5-minute window from accumulated litres
+    float pulseLph5min = (float)((windowLitresPulse / (HISTORY_SAMPLE_INTERVAL_MS / 1000.0)) * 3600.0);
+
+    recordHistorySample(pulseLph5min);
+
+    // Reset window accumulator for the next 5-minute bucket
+    windowLitresPulse = 0.0;
+
     lastHistorySampleMs = nowMs;
-    recordHistorySample((float)lastLitresPerHour);
 
     double maxPct1h = tankLevelMaxLast1h(nowMs);
     float pctToRecord = (maxPct1h >= 0) ? (float)maxPct1h : ((tankEverSeen && tankLevelPercent >= 0) ? (float)tankLevelPercent : 0.0f);
     recordFuelHistorySample(pctToRecord);
   }
 
+  // Handle 2-second publish interval & continuous window accumulation
   if (nowMs - lastPublishMs >= PUBLISH_INTERVAL_MS) {
     noInterrupts();
     uint32_t currentPulses = pulseCount;
@@ -1034,15 +984,23 @@ void loop() {
     totalLitresLifetime += litresThisPeriod;
     totalLitresToday += litresThisPeriod;
 
+    // Accumulate volume for the current 5-minute history window
+    windowLitresPulse += litresThisPeriod;
+
     lastLitresPerHour = (elapsedS > 0) ? (litresThisPeriod / elapsedS) * 3600.0 : 0.0;
 
     if (newPulses > 0) {
+      lastPulseSeenMs = nowMs;
       prefs.putFloat("total_l", totalLitresLifetime);
       prefs.putFloat("today_l", totalLitresToday);
     }
 
-    Serial.printf("Pulses: %u total, +%u this period | %.3f L/hr | today %.3f L | lifetime %.3f L\n",
-                  currentPulses, newPulses, lastLitresPerHour, totalLitresToday, totalLitresLifetime);
+    if (nowMs - lastPulseSeenMs <= RUNNING_TIMEOUT_MS) {
+      totalRunSeconds += (uint32_t)elapsedS;
+      if (newPulses > 0) {
+        prefs.putUInt("run_sec", totalRunSeconds);
+      }
+    }
 
     broadcastTelemetry();
   }
