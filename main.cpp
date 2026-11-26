@@ -13,6 +13,7 @@
 #include <sys/time.h>
 #include <esp_task_wdt.h>
 #include <esp_sntp.h>
+#include <math.h>
 
 // ---------- NMEA2000 CAN pin config ----------
 #define ESP32_CAN_TX_PIN GPIO_NUM_5   // -> SN65HVD230 CTX
@@ -49,6 +50,9 @@ const uint8_t N2K_FUEL_TANK_INSTANCE = 0;
 const tN2kFluidType N2K_FUEL_TYPE = N2kft_Fuel;
 const bool FILTER_BY_FLUID_TYPE = true;
 const unsigned long TANK_STALE_MS = 30000UL;
+
+// N2K Magnetic Heading Config
+const unsigned long HEADING_STALE_MS = 10000UL;
 
 // Telemetry UDP push to Victron dashboard
 IPAddress DASHBOARD_IP(192, 168, 8, 66);
@@ -92,6 +96,10 @@ double tankLevelPercent   = -1.0;
 double tankCapacityLitres = -1.0;
 unsigned long lastTankMsgMs = 0;
 bool tankEverSeen = false;
+
+double magneticHeadingDeg = -1.0;
+unsigned long lastHeadingMsgMs = 0;
+bool headingEverSeen = false;
 
 const unsigned long TANK_LEVEL_BUCKET_MS = 2UL * 60 * 1000UL; 
 const int TANK_LEVEL_NUM_BUCKETS = 30;                         
@@ -155,7 +163,7 @@ void recordTodayHistorySample(float litres) {
 }
 
 void handleTodayHistory() {
-  DynamicJsonDocument doc(1024);
+  StaticJsonDocument<1024> doc;
   JsonArray arr = doc.to<JsonArray>();
 
   for (int i = 0; i < todayHistoryCount; i++) {
@@ -264,21 +272,37 @@ void IRAM_ATTR onPulse() {
 
 // ---------- NMEA2000 ----------
 void HandleNMEA2000Msg(const tN2kMsg &N2kMsg) {
-  if (N2kMsg.PGN != 127505L) return;
+  if (N2kMsg.PGN == 127505L) {
+    unsigned char instance;
+    tN2kFluidType fluidType;
+    double level, capacity;
 
-  unsigned char instance;
-  tN2kFluidType fluidType;
-  double level, capacity;
+    if (!ParseN2kFluidLevel(N2kMsg, instance, fluidType, level, capacity)) return;
+    if (instance != N2K_FUEL_TANK_INSTANCE) return;
+    if (FILTER_BY_FLUID_TYPE && fluidType != N2K_FUEL_TYPE) return;
 
-  if (!ParseN2kFluidLevel(N2kMsg, instance, fluidType, level, capacity)) return;
-  if (instance != N2K_FUEL_TANK_INSTANCE) return;
-  if (FILTER_BY_FLUID_TYPE && fluidType != N2K_FUEL_TYPE) return;
+    tankLevelPercent = level;       
+    tankCapacityLitres = capacity;  
+    lastTankMsgMs = millis();
+    tankEverSeen = true;
+    recordTankLevelSample(level, lastTankMsgMs);
+  } else if (N2kMsg.PGN == 127250L) {
+    unsigned char sid;
+    double headingRad, deviationRad, variationRad;
+    tN2kHeadingReference ref;
 
-  tankLevelPercent = level;       
-  tankCapacityLitres = capacity;  
-  lastTankMsgMs = millis();
-  tankEverSeen = true;
-  recordTankLevelSample(level, lastTankMsgMs);
+    if (!ParseN2kHeading(N2kMsg, sid, headingRad, deviationRad, variationRad, ref)) return;
+    if (ref != N2khr_magnetic && ref != N2khr_true) return;
+    if (isnan(headingRad)) return;
+
+    double deg = headingRad * 180.0 / PI;
+    while (deg < 0.0) deg += 360.0;
+    while (deg >= 360.0) deg -= 360.0;
+
+    magneticHeadingDeg = deg;
+    lastHeadingMsgMs = millis();
+    headingEverSeen = true;
+  }
 }
 
 double currentTankLitres() {
@@ -289,6 +313,11 @@ double currentTankLitres() {
 bool tankDataIsStale() {
   if (!tankEverSeen) return true;
   return (millis() - lastTankMsgMs) > TANK_STALE_MS;
+}
+
+bool headingDataIsStale() {
+  if (!headingEverSeen) return true;
+  return (millis() - lastHeadingMsgMs) > HEADING_STALE_MS;
 }
 
 // ---------- Web Dashboard (Main Layout) ----------
@@ -406,6 +435,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <div class="data-row"><span class="data-label">Total Run Time</span><span class="data-val" id="runHours">&mdash;</span></div>
       <div class="data-row"><span class="data-label">Fuel Capacity (Max)</span><span class="data-val" id="tankLitres">&mdash;</span></div>
       <div class="data-row"><span class="data-label">Fuel Level (Realtime)</span><span class="data-val" id="tankPctRealtime">&mdash;</span></div>
+      <div class="data-row"><span class="data-label">Heading</span><span class="data-val" id="heading">&mdash;</span></div>
       <div class="data-row"><span class="data-label">Metering Pulses</span><span class="data-val" id="pulses">&mdash;</span></div>
       <div class="data-row"><span class="data-label">Wi-Fi Signal</span><span class="data-val" id="rssi">&mdash;</span></div>
     </div>
@@ -479,6 +509,13 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       document.getElementById('runHours').textContent = d.hours_run.toFixed(1) + ' hrs';
       document.getElementById('pulses').textContent = d.pulses;
       document.getElementById('rssi').textContent = d.rssi + ' dBm';
+
+      const hdgEl = document.getElementById('heading');
+      if (!d.heading_seen || d.hdg_mag_deg === null || d.hdg_mag_deg === undefined) {
+        hdgEl.textContent = '--';
+      } else {
+        hdgEl.textContent = d.hdg_mag_deg.toFixed(1) + '°' + (d.heading_stale ? ' (stale)' : '');
+      }
 
       document.getElementById('timePill').textContent = d.time_str ? d.time_str : 'No NTP';
       document.getElementById('sys-stats').textContent = 'Uptime: ' + Math.floor(d.uptime_s / 3600) + 'h ' + Math.floor((d.uptime_s % 3600) / 60) + 'm';
@@ -755,7 +792,7 @@ void handleFuelGraph() {
 }
 
 void handleHistory() {
-  DynamicJsonDocument doc(4096);
+  StaticJsonDocument<5120> doc;
   JsonArray arr = doc.to<JsonArray>();
 
   for (int i = 0; i < historyCount; i++) {
@@ -769,7 +806,7 @@ void handleHistory() {
 }
 
 void handleFuelHistory() {
-  DynamicJsonDocument doc(4096);
+  StaticJsonDocument<5120> doc;
   JsonArray arr = doc.to<JsonArray>();
 
   for (int i = 0; i < fuelHistoryCount; i++) {
@@ -783,7 +820,7 @@ void handleFuelHistory() {
 }
 
 void handleData() {
-  StaticJsonDocument<384> doc;
+  StaticJsonDocument<512> doc;
   noInterrupts();
   uint32_t currentPulses = pulseCount;
   interrupts();
@@ -836,6 +873,15 @@ void handleData() {
     doc["tank_litres_max_1h"] = (char*)nullptr;
   }
 
+  bool hdgStale = headingDataIsStale();
+  doc["heading_seen"]  = headingEverSeen;
+  doc["heading_stale"] = hdgStale;
+  if (headingEverSeen && magneticHeadingDeg >= 0.0) {
+    doc["hdg_mag_deg"] = magneticHeadingDeg;
+  } else {
+    doc["hdg_mag_deg"] = (char*)nullptr;
+  }
+
   String out;
   serializeJson(doc, out);
   server.send(200, "application/json", out);
@@ -846,7 +892,7 @@ void handleNotFound() {
 }
 
 void broadcastTelemetry() {
-  StaticJsonDocument<256> doc;
+  StaticJsonDocument<384> doc;
   noInterrupts();
   uint32_t currentPulses = pulseCount;
   interrupts();
@@ -856,10 +902,14 @@ void broadcastTelemetry() {
   doc["total_l"]  = totalLitresLifetime;
   doc["pulses"]   = currentPulses;
 
-  doc["tank_seen"]        = tankEverSeen;
-  doc["tank_stale"]       = tankDataIsStale();
-  doc["tank_pct"]         = tankLevelPercent;
-  doc["tank_capacity_l"]  = tankCapacityLitres;
+  doc["tank_seen"]       = tankEverSeen;
+  doc["tank_stale"]      = tankDataIsStale();
+  doc["tank_pct"]        = tankLevelPercent;
+  doc["tank_capacity_l"] = tankCapacityLitres;
+
+  doc["heading_seen"]  = headingEverSeen;
+  doc["heading_stale"] = headingDataIsStale();
+  doc["hdg_mag_deg"]   = magneticHeadingDeg;
 
   String out;
   serializeJson(doc, out);
